@@ -47,13 +47,14 @@ public static partial class GraphicsWindowCapture
         finally { Marshal.Release(pointer); }
         if (item.Size.Width != width || item.Size.Height != height) throw new CaptureException("ERR_SCROLL_002");
         var stitcher = new Stitcher(crop.Width, crop.Height, Math.Min(24, crop.Width / 8), Stitcher.MaximumDimension);
-        var feedback = new ScrollWheelFeedback();
+        var gate = new ScrollFrameGate(target.Handle, control.ControlWindow);
+        var feedback = gate.Wheel;
         int[] buffer = new int[checked(crop.Width * crop.Height)];
         var clock = Stopwatch.StartNew();
         Direct3D11CaptureFrame? latest = null;
         int frames = 0;
-        long settleUntil = 250, lastReport = -1000;
-        bool hadFocus = false, wasAuto = false, uncertain = false;
+        long lastReport = -1000;
+        bool uncertain = false;
         string reason = "scroll.done", status = "scroll.waiting", lastMessage = "";
         int lastHeight = -1, lastFrames = -1;
         void Report(string message, bool force = false)
@@ -75,45 +76,39 @@ public static partial class GraphicsWindowCapture
         try
         {
             session.StartCapture();
-            while (!control.FinishRequested)
+            while (true)
             {
                 token.ThrowIfCancellationRequested();
                 long now = clock.ElapsedMilliseconds;
-                if (now >= 180_000) { reason = "scroll.timeout"; break; }
+                var step = gate.Next(now, WindowTargets.Foreground(), control.Auto, control.FinishRequested);
+                if (step == ScrollFrameGate.Step.Timeout) { reason = "scroll.timeout"; break; }
+                if (step == ScrollFrameGate.Step.Unverified) { reason = "scroll.unverified"; break; }
                 if (!SameScrollTarget(target)) { reason = "scroll.partial"; break; }
                 // Drain the free-threaded pool; retain just the most recent frame during settling.
                 for (int i = 0; i < 4; i++)
                 {
-                    var frame = pool.TryGetNextFrame();
-                    if (frame is null) break;
+                    var next = pool.TryGetNextFrame();
+                    if (next is null) break;
                     latest?.Dispose();
-                    latest = frame;
+                    latest = next;
                 }
-                bool focused = WindowTargets.Foreground() == target.Handle;
-                if (!focused)
+                if (step == ScrollFrameGate.Step.Waiting)
                 {
-                    hadFocus = false; feedback.Reset();
                     Report("scroll.waiting");
                     await Task.Delay(100, token).ConfigureAwait(false);
                     continue;
                 }
-                bool auto = control.Auto;
-                if (!hadFocus || auto != wasAuto)
+                if (step == ScrollFrameGate.Step.Settling)
                 {
-                    settleUntil = now + 250;
-                    feedback.Reset();
-                    hadFocus = true; wasAuto = auto;
-                }
-                if (now < settleUntil)
-                {
-                    await Task.Delay(90, token).ConfigureAwait(false);
+                    await Task.Delay(control.FinishRequested ? 40 : 90, token).ConfigureAwait(false);
                     continue;
                 }
 
-                if (latest is not null)
+                bool last = step == ScrollFrameGate.Step.Last;
+                if (last && (latest is null || !feedback.Accepts(latest.SystemRelativeTime)))
+                { reason = "scroll.unverified"; break; }
+                if (latest is { } frame)
                 {
-                    using var frame = latest;
-                    latest = null;
                     if (frame.ContentSize.Width != width || frame.ContentSize.Height != height)
                     { reason = "scroll.partial"; break; }
                     if (feedback.Accepts(frame.SystemRelativeTime))
@@ -122,8 +117,14 @@ public static partial class GraphicsWindowCapture
                         if (!readback.TryCopy(frame.Surface, width, height, buffer))
                         { reason = "scroll.partial"; break; }
                         if (!SameScrollTarget(target)) { reason = "scroll.partial"; break; }
-                        if (WindowTargets.Foreground() != target.Handle) continue;
+                        if (!gate.CanAppend(WindowTargets.Foreground(), step))
+                        {
+                            if (last) { reason = "scroll.unverified"; break; }
+                            // Focus changed during GPU readback. Keep this frame for a possible Finish.
+                            continue;
+                        }
                         buffer = stitcher.Add(buffer, out var match, out var added, token) ?? new int[checked(crop.Width * crop.Height)];
+                        if (last && feedback.Pending && added == 0) uncertain = true;
                         if (added > 0) { frames++; uncertain = false; status = frames == 1 ? "scroll.ready" : "scroll.capturing"; }
                         if (match == Stitcher.Result.Full) { reason = "scroll.limit"; break; }
                         if (match == Stitcher.Result.Lost || match == Stitcher.Result.Up)
@@ -134,9 +135,12 @@ public static partial class GraphicsWindowCapture
                         }
                         else feedback.Observe(frame.SystemRelativeTime, added);
                     }
+                    latest.Dispose();
+                    latest = null;
                 }
 
-                if (control.FinishRequested) break;
+                if (last) break;
+                if (control.FinishRequested) continue;
                 if (feedback.TimedOut(Stopwatch.GetElapsedTime(0)))
                 {
                     control.Auto = false;
@@ -151,8 +155,7 @@ public static partial class GraphicsWindowCapture
                     switch (ScrollWheel.TryDown(target, crop, width, height, control, token))
                     {
                         case ScrollWheel.Result.Sent:
-                            feedback.Sent(Stopwatch.GetElapsedTime(0));
-                            settleUntil = clock.ElapsedMilliseconds + 700;
+                            gate.WheelSent(clock.ElapsedMilliseconds, Stopwatch.GetElapsedTime(0));
                             status = "scroll.capturing";
                             break;
                         case ScrollWheel.Result.Waiting:
@@ -171,7 +174,7 @@ public static partial class GraphicsWindowCapture
             token.ThrowIfCancellationRequested();
             if (frames == 0)
                 throw new CaptureException(reason == "scroll.partial" ? "ERR_SCROLL_002" : "ERR_SCROLL_003");
-            if (reason == "scroll.done") reason = frames <= 1 ? "scroll.noMovement" : uncertain ? "scroll.gap" : reason;
+            if (reason == "scroll.done") reason = uncertain ? "scroll.unverified" : frames <= 1 ? "scroll.noMovement" : reason;
         }
         finally
         {

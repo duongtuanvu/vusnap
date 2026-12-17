@@ -74,6 +74,7 @@ internal sealed class ScrollingCaptureWindow : Window
         {
             life.Token.ThrowIfCancellationRequested();
             Show();
+            _control.ControlWindow = new System.Windows.Interop.WindowInteropHelper(this).Handle;
             return await GraphicsWindowCapture.ScrollAsync(_target,_crop,_width,_height,_control,progress,life.Token);
         }
         finally

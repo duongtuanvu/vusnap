@@ -1027,7 +1027,8 @@ public partial class MainWindow : Window
     /// <summary>Lưu đường dẫn đang nhập; để trống thì quay về thư mục mặc định, đường dẫn sai thì giữ giá trị cũ.</summary>
     private void ApplySaveDir()
     {
-        if (_loading) return;
+        // Enter also triggers LostFocus. Don't retry a rolled-back path and clear its error.
+        if (_loading || SaveDirBox.Text == _settings.SaveDirectory) return;
         var text = Environment.ExpandEnvironmentVariables(SaveDirBox.Text.Trim().Trim('"'));
         if (text.Length == 0) text = new AppSettings().SaveDirectory;
         try { text = Path.GetFullPath(text); }
@@ -1037,9 +1038,16 @@ public partial class MainWindow : Window
             SetStatus(Loc.T("save.invalid"));
             return;
         }
+        var previous = _settings.SaveDirectory;
         _settings.SaveDirectory = text;
+        if (!SaveSettings())
+        {
+            _settings.SaveDirectory = previous;
+            SaveDirBox.Text = previous;
+            SetStatus($"[{ErrorCodes.SettingsWrite}] " + Loc.T("save.dirWriteFail"));
+            return;
+        }
         SaveDirBox.Text = text;
-        SaveSettings();
         SetStatus("");
     }
 

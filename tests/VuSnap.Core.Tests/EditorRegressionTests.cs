@@ -39,10 +39,12 @@ internal static class EditorRegressionTests
                 {
                     Source = new Uri("pack://application:,,,/VuSnap;component/Styles/UiPro.xaml")
                 });
+                run("OCR retries retain edits until a nonempty result succeeds", OcrRetries);
                 run("multi-layer edits preserve other properties through undo and redo", MultiSelection);
                 run("pen appends points and finalizes all stroke styles", PenDrawing);
                 run("OCR and QR limits reject before committing or rendering annotations", AnalysisLimits);
                 run("settings sliders persist on completion and debounce keyboard edits", SettingsSliders);
+                run("save folder stays consistent with Quick Save after a failed write and retry", SaveFolder);
                 app.Shutdown();
             }
             catch (Exception ex) { setupFailure = ex; }
@@ -177,6 +179,82 @@ internal static class EditorRegressionTests
         finally { window.Close(); }
     }
 
+    private static void OcrRetries()
+    {
+        // Drive the real controls without depending on an installed OCR language pack.
+        var result = new TaskCompletionSource<string>();
+        var window = new TextAnalysisWindow((_, _) => result.Task);
+        var previousContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(window.Dispatcher));
+        try
+        {
+            var languages = Field<ComboBox>(window, "_languages");
+            languages.Items.Add(new OcrOption("windows", "en-US", "Test"));
+            languages.SelectedIndex = 0;
+            var text = Field<TextBox>(window, "_text");
+            var status = Field<TextBlock>(window, "_status");
+            var run = Field<Button>(window, "_run");
+            var cancel = Field<Button>(window, "_cancel");
+            var copy = Field<Button>(window, "_copy");
+
+            void Start()
+            {
+                result = new TaskCompletionSource<string>();
+                run.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Check(text.IsReadOnly && !copy.IsEnabled && !run.IsEnabled && !languages.IsEnabled &&
+                    cancel.IsEnabled && status.Text == Loc.T("ocr.running"), "Wrong controls while recognizing");
+            }
+
+            void Drain() => window.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+
+            const string edits = "Edited text";
+            void CheckPreserved(string reason)
+            {
+                Drain();
+                Check(text.Text == edits && text.SelectedText == "Edited", "OCR discarded text or selection");
+                Check(status.Text.Contains(reason) && status.Text.Contains(Loc.T("ocr.kept")), "Wrong retry status");
+                Check(!text.IsReadOnly && copy.IsEnabled && run.IsEnabled && languages.IsEnabled &&
+                    !cancel.IsEnabled, "Edited text not usable after retry");
+            }
+
+            Start();
+            result.SetResult("");
+            Drain();
+            Check(!copy.IsEnabled && status.Text == Loc.T("ocr.empty"), "Empty first result should not be copyable");
+            text.Text = edits;
+            text.Select(0, 6);
+            Start();
+            Check(text.Text == edits, "Retry cleared text before completion");
+            cancel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            result.SetResult("Late result");
+            CheckPreserved(Loc.T("ocr.timeout"));
+            Start();
+            result.SetException(new UtilityException("ERR_OCR_003"));
+            CheckPreserved("ERR_OCR_003");
+            Start();
+            result.SetException(new InvalidOperationException());
+            CheckPreserved("ERR_OCR_004");
+            Start();
+            result.SetResult("   ");
+            CheckPreserved(Loc.T("ocr.empty"));
+            Start();
+            result.SetResult("New result");
+            Drain();
+            Check(text.Text == "New result" && copy.IsEnabled && status.Text == Loc.T("ocr.done"), "Valid retry not applied");
+
+            Start();
+            window.Close();
+            result.SetResult("Late after close");
+            Drain();
+            Check(text.Text.Length == 0, "Closed editor repopulated by late recognition");
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+            if (!Field<bool>(window, "_closed")) window.Close();
+        }
+    }
+
     private static void Pump(int milliseconds)
     {
         var frame = new DispatcherFrame();
@@ -210,6 +288,47 @@ internal static class EditorRegressionTests
             slider.Value = 14;
             Call(window, "FlushSliderSettings");
             Check(SettingsService.Load().DefaultThickness == 14, "Pending value lost before capture/close");
+        }
+        finally { Set(window, "_exiting", true); window.Close(); }
+    }
+
+    private static void SaveFolder()
+    {
+        var folder = SettingsService.DataFolder;
+        var previous = System.IO.Path.Combine(folder, "original");
+        var next = System.IO.Path.Combine(folder, "new folder");
+        SettingsService.Save(new VuSnap.Models.AppSettings { SaveDirectory = previous });
+        var window = new MainWindow();
+        try
+        {
+            var box = Field<TextBox>(window, "SaveDirBox");
+            var banner = Field<Border>(window, "StatusBanner");
+            var status = Field<TextBlock>(window, "StatusText");
+            void Apply() => box.RaiseEvent(new RoutedEventArgs(UIElement.LostFocusEvent));
+            void VerifyFolder(string expected)
+            {
+                Check(box.Text == expected, "Wrong folder shown in settings");
+                Check(Field<VuSnap.Models.AppSettings>(window, "_settings").SaveDirectory == expected,
+                    "Subsequent settings changes would persist the wrong folder");
+                Check(SettingsService.Load().SaveDirectory == expected, "Quick Save reads a different folder");
+            }
+
+            // Keep settings readable, but prevent the atomic replacement on Windows.
+            using (System.IO.File.OpenRead(System.IO.Path.Combine(folder, "settings.json")))
+            {
+                box.Text = next;
+                Apply();
+                VerifyFolder(previous);
+            }
+            Apply(); // Duplicate focus event after the write lock has gone away.
+            Check(banner.Visibility == Visibility.Visible && status.Text.Contains(ErrorCodes.SettingsWrite) &&
+                status.Text.Contains(Loc.T("save.dirWriteFail")), "Save folder error was lost");
+            VerifyFolder(previous);
+
+            box.Text = $"\"{next}\"";
+            Apply();
+            VerifyFolder(next);
+            Check(banner.Visibility == Visibility.Collapsed, "Old error still visible after retry");
         }
         finally { Set(window, "_exiting", true); window.Close(); }
     }

@@ -32,6 +32,8 @@ namespace VuSnap.Tests
             run("scroll validates bounds, duplicates and cancellation", Limits);
             run("four repeated rows across a gap cannot join two pages", ShortFalseOverlap);
             run("auto scroll awaits fresh frames and pauses on starvation", WheelFeedback);
+            run("Finish drains the last verified manual and Auto frame after the controller takes focus", FinishDrain);
+            run("Finish respects foreign focus, stale wheel frames and the session timeout", FinishGuards);
             run("GPU crop preserves pixels, row pitch and bounds", GpuCropTest.Run);
             run("scroll preserves fixed header and footer", FixedEdges);
             run("scroll crop and mixed-DPI pointer guards", Geometry);
@@ -80,6 +82,54 @@ namespace VuSnap.Tests
             feedback.Sent(sent);
             feedback.Observe(sent + TimeSpan.FromMilliseconds(300), 20);
             Check(feedback.UnchangedSteps == 0 && !feedback.Pending, "growth must clear idle count");
+        }
+
+        static void FinishDrain()
+        {
+            var page = Page(false);
+            foreach (var auto in new[] { false, true })
+            {
+                var control = new ScrollCaptureControl { ControlWindow = 2, Auto = auto };
+                var gate = new ScrollFrameGate(1, control.ControlWindow);
+                var stitcher = New();
+                gate.Next(0, 1, auto, false);
+                Check(gate.Next(250, 1, auto, false) == ScrollFrameGate.Step.Capture, "source ready");
+                Feed(stitcher, Frame(page, 0));
+                if (auto) gate.WheelSent(250, TimeSpan.FromSeconds(10));
+
+                // Mouse-down changes foreground before Click requests Finish.
+                Check(gate.Next(260, 2, auto, false) == ScrollFrameGate.Step.Waiting, "ordinary capture must pause");
+                Check(!gate.CanAppend(2, ScrollFrameGate.Step.Capture), "controller allowed regular capture");
+                control.Finish();
+                Check(!control.Auto && control.FinishRequested, "Finish must stop Auto");
+                var due = auto ? 950 : 550;
+                Check(gate.Next(300, 2, control.Auto, control.FinishRequested) == ScrollFrameGate.Step.Settling, "no drain");
+                Check(gate.Next(due - 1, 2, false, true) == ScrollFrameGate.Step.Settling, "early final read");
+                var step = gate.Next(due, 2, false, true);
+                Check(step == ScrollFrameGate.Step.Last && gate.CanAppend(2, step), "deadline shifted");
+                Check(gate.Wheel.Pending == auto && gate.Wheel.Accepts(TimeSpan.FromSeconds(11)), "lost wheel feedback");
+                Check(Feed(stitcher, Frame(page, 57)) == Stitcher.Result.Added && stitcher.Height == H + 57, "missing tail");
+                Check(Feed(stitcher, Frame(page, 57)) == Stitcher.Result.Same && stitcher.Height == H + 57, "duplicate tail");
+            }
+        }
+
+        static void FinishGuards()
+        {
+            var gate = new ScrollFrameGate(1, 2);
+            gate.Next(0, 1, true, false);
+            gate.WheelSent(250, TimeSpan.FromSeconds(10));
+            gate.Next(300, 2, false, true);
+            var last = gate.Next(950, 2, false, true);
+            Check(!gate.Wheel.Accepts(TimeSpan.FromSeconds(10)), "stale pre-wheel frame");
+            Check(!gate.CanAppend(3, last), "foreign focus during readback");
+
+            gate = new ScrollFrameGate(1, 2);
+            gate.Next(0, 1, false, false);
+            gate.Next(300, 3, false, false);
+            Check(gate.Next(310, 2, false, true) == ScrollFrameGate.Step.Unverified, "resume from unrelated window");
+            gate.Next(179_800, 1, false, false);
+            gate.Next(179_900, 2, false, true);
+            Check(gate.Next(180_000, 2, false, true) == ScrollFrameGate.Step.Timeout, "Finish extended session");
         }
 
         static void Geometry()

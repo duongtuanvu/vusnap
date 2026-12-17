@@ -9,7 +9,7 @@ namespace VuSnap.Windows;
 
 internal sealed class TextAnalysisWindow : Window
 {
-    private readonly BitmapSource _image;
+    private readonly Func<OcrOption, CancellationToken, Task<string>> _recognize;
     private readonly ComboBox _languages = new() { DisplayMemberPath = "Display", MinWidth = 0, Margin = new Thickness(0, 0, 8, 0) };
     private readonly TextBox _text = new()
     {
@@ -25,8 +25,11 @@ internal sealed class TextAnalysisWindow : Window
     private bool _closed;
 
     public TextAnalysisWindow(BitmapSource image)
+        : this((option, token) => OfflineOcrService.RecognizeAsync(image, option, token)) { }
+
+    internal TextAnalysisWindow(Func<OcrOption, CancellationToken, Task<string>> recognize)
     {
-        _image = image;
+        _recognize = recognize;
         Title = Loc.T("ocr.title"); Width = 720; Height = 530; MinWidth = 440; MinHeight = 360;
         WindowStartupLocation = WindowStartupLocation.CenterOwner; ShowInTaskbar = false;
         SetResourceReference(BackgroundProperty, "WindowBrush");
@@ -95,27 +98,64 @@ internal sealed class TextAnalysisWindow : Window
 
     private async Task RunAsync()
     {
-        if (_job is not null || _languages.SelectedItem is not OcrOption option) return;
-        using var job = new CancellationTokenSource(); _job = job;
-        _run.IsEnabled = _languages.IsEnabled = _copy.IsEnabled = false; _cancel.IsEnabled = true;
-        _text.IsReadOnly = true; _text.Clear(); _status.Text = Loc.T("ocr.running");
+        if (_closed || _job is not null || _languages.SelectedItem is not OcrOption option) return;
+        using var job = new CancellationTokenSource();
+        _job = job;
+        _run.IsEnabled = _languages.IsEnabled = _copy.IsEnabled = false;
+        _cancel.IsEnabled = true;
+        // Leave the editor untouched while retrying, including the user's selection and undo history.
+        _text.IsReadOnly = true;
+        _status.Text = Loc.T("ocr.running");
+
+        void KeepText(string message)
+        {
+            if (!_closed && _job == job)
+                _status.Text = _text.Text.Length == 0 ? message : message + " " + Loc.T("ocr.kept");
+        }
+
         try
         {
-            var result = await OfflineOcrService.RecognizeAsync(_image, option, job.Token);
-            if (_closed) return;
-            _text.Text = result; _status.Text = Loc.T(result.Length == 0 ? "ocr.empty" : "ocr.done");
+            var result = await _recognize(option, job.Token);
+            if (_closed || _job != job) return;
+            // Cancel can be clicked after the engine finishes but before the dispatcher resumes.
+            job.Token.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(result))
+            {
+                KeepText(Loc.T("ocr.empty"));
+                return;
+            }
+            _text.Text = result;
+            _status.Text = Loc.T("ocr.done");
         }
-        catch (OperationCanceledException) { if (!_closed) _status.Text = Loc.T("ocr.timeout"); }
+        catch (Exception ex) when (ex is OperationCanceledException || job.IsCancellationRequested)
+        {
+            KeepText(Loc.T("ocr.timeout"));
+        }
         catch (Exception ex)
         {
             var code = ex is UtilityException ue ? ue.Code : "ERR_OCR_004";
             ErrorLog.Write(code, ex);
-            if (!_closed) _status.Text = "[" + code + "] " + Loc.T(code switch { "ERR_OCR_001" => "ocr.unavailable", "ERR_OCR_002" => "ocr.large", "ERR_OCR_003" => "ocr.timeout", _ => "ocr.failed" });
+            KeepText("[" + code + "] " + Loc.T(code switch
+            {
+                "ERR_OCR_001" => "ocr.unavailable",
+                "ERR_OCR_002" => "ocr.large",
+                "ERR_OCR_003" => "ocr.timeout",
+                _ => "ocr.failed"
+            }));
         }
         finally
         {
-            _job = null;
-            if (!_closed) { _run.IsEnabled = _languages.IsEnabled = true; _cancel.IsEnabled = false; _text.IsReadOnly = false; _copy.IsEnabled = _text.Text.Length > 0; }
+            if (_job == job)
+            {
+                _job = null;
+                if (!_closed)
+                {
+                    _run.IsEnabled = _languages.IsEnabled = true;
+                    _cancel.IsEnabled = false;
+                    _text.IsReadOnly = false;
+                    _copy.IsEnabled = _text.Text.Length > 0;
+                }
+            }
         }
     }
 
