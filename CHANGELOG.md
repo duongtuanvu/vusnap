@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- If a save folder change cannot be saved, show a warning and keep the previous folder in both Settings and Quick Save.
+- Keep edited OCR text and its selection when a retry is canceled, times out, fails or returns no text.
+- On Finish, briefly wait for the last manual or automatic scroll, stitch only verified rows and flag an unconfirmed end in the preview.
+
 ## [0.3.1] - Unreleased
 
 - WGC isolated HWND capture with D3D11, bounded frame allocation, timeout and cancellation.

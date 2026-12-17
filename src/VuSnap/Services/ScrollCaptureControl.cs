@@ -7,6 +7,7 @@ namespace VuSnap.Services;
 internal sealed class ScrollCaptureControl
 {
     private int _auto, _finish;
+    public IntPtr ControlWindow { get; set; }
     public bool Auto { get => Volatile.Read(ref _auto) != 0; set => Volatile.Write(ref _auto, value ? 1 : 0); }
     public bool FinishRequested => Volatile.Read(ref _finish) != 0;
     public void Finish() { Volatile.Write(ref _finish, 1); Auto = false; }
@@ -34,6 +35,57 @@ internal sealed class ScrollWheelFeedback
     }
 
     public void Reset() { _sentAt = null; UnchangedSteps = 0; }
+}
+
+// One worker owns the timing state. A click on Finish activates the control window
+// before WPF raises Click; preserve pending wheel feedback through that hand-off.
+internal sealed class ScrollFrameGate(IntPtr source, IntPtr controls)
+{
+    public enum Step { Waiting, Settling, Capture, Last, Unverified, Timeout }
+    public ScrollWheelFeedback Wheel { get; } = new();
+    private bool _focused, _wasAuto, _fromSource;
+    private long _settleUntil;
+    private long? _finishAt;
+
+    private bool IsController(IntPtr window) => controls != IntPtr.Zero && window == controls;
+    public bool CanAppend(IntPtr foreground, Step step)
+    {
+        if (foreground == source) return step is Step.Capture or Step.Last;
+        if (!IsController(foreground)) _fromSource = false;
+        return step == Step.Last && _fromSource;
+    }
+
+    public void WheelSent(long now, TimeSpan timestamp)
+    {
+        Wheel.Sent(timestamp);
+        _settleUntil = now + 700;
+    }
+
+    public Step Next(long now, IntPtr foreground, bool auto, bool finish)
+    {
+        if (now >= 180_000) return Step.Timeout;
+        if (foreground != source)
+        {
+            _focused = false;
+            if (!IsController(foreground)) { _fromSource = false; Wheel.Reset(); }
+        }
+        if (finish)
+        {
+            if (!_fromSource) return Step.Unverified;
+            // Fixed deadline, never extended by new frames or by Finish turning Auto off.
+            _finishAt ??= Math.Max(now + 250, _settleUntil);
+            return now < _finishAt.Value ? Step.Settling : Step.Last;
+        }
+        if (foreground != source) return Step.Waiting;
+        if (!_focused || auto != _wasAuto)
+        {
+            _settleUntil = now + 250;
+            Wheel.Reset();
+            _fromSource = _focused = true;
+            _wasAuto = auto;
+        }
+        return now < _settleUntil ? Step.Settling : Step.Capture;
+    }
 }
 
 internal static class ScrollWheel
